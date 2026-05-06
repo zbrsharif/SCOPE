@@ -1,0 +1,712 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.colors as colors
+from scipy.stats import skew, kurtosis
+from mpl_toolkits.mplot3d import Axes3D
+
+# =========================================================
+# USER SETTINGS
+# =========================================================
+filename = r'F:\Zubair Paper\SCOOPE\SCOOPE DATASET\Zubi_Jumping_J1_Raw_0.bin'
+
+# Radar config
+num_frames = 100
+num_chirps = 255
+num_samples_per_chirp = 256
+num_rx_antennas = 4
+
+# FMCW parameters
+c = 3e8
+start_freq = 77e9
+sample_rate = 10e6
+freq_slope = 70.006e12  # Hz/s
+range_fft_size = 256
+doppler_fft_size = 256
+
+# Wavelength and antenna spacing
+lam = c / start_freq
+d = lam / 2  # assumed RX spacing
+
+# Range gate
+min_range_m = 0.3
+max_range_m = 6.0
+
+# Doppler gate
+doppler_exclude_bins = 4
+
+# CFAR settings
+guard_r = 2
+guard_d = 2
+train_r = 6
+train_d = 6
+cfar_scale = 4.5
+
+# Point cloud settings
+max_points_per_frame = 100
+power_threshold_ratio = 0.15
+
+
+# =========================================================
+# DATA LOADING
+# =========================================================
+def read_radar_data(filename, num_frames, num_chirps, num_samples_per_chirp, num_rx_antennas):
+    dtype = np.dtype([('real', np.int16), ('imag', np.int16)])
+    raw_data = np.fromfile(filename, dtype=dtype)
+
+    complex_data = raw_data['real'].astype(np.float32) + 1j * raw_data['imag'].astype(np.float32)
+
+    expected_size = num_frames * num_chirps * num_samples_per_chirp * num_rx_antennas
+    print("Read samples:", complex_data.size)
+    print("Expected samples:", expected_size)
+
+    if complex_data.size != expected_size:
+        raise ValueError(
+            f"File size mismatch. Expected {expected_size} complex samples, got {complex_data.size}"
+        )
+
+    data = complex_data.reshape((num_frames, num_chirps, num_samples_per_chirp, num_rx_antennas))
+    return data
+
+
+# =========================================================
+# PREPROCESSING
+# =========================================================
+def remove_dc_clutter(data):
+    clutter_mean = np.mean(data, axis=1, keepdims=True)
+    return data - clutter_mean
+
+
+def compute_range_fft(data, n_fft=256):
+    window = np.hanning(data.shape[2]).reshape(1, 1, -1, 1)
+    return np.fft.fft(data * window, n=n_fft, axis=2)
+
+
+def compute_doppler_fft(range_cube, n_fft=256):
+    window = np.hanning(range_cube.shape[1]).reshape(1, -1, 1, 1)
+    doppler_cube = np.fft.fft(range_cube * window, n=n_fft, axis=1)
+    doppler_cube = np.fft.fftshift(doppler_cube, axes=1)
+    return doppler_cube
+
+
+# =========================================================
+# RANGE / DOPPLER CONVERSIONS
+# =========================================================
+def range_bin_to_meters(bin_idx, sample_rate, freq_slope, n_fft):
+    freq_res = sample_rate / n_fft
+    beat_freq = bin_idx * freq_res
+    return (c * beat_freq) / (2 * freq_slope)
+
+
+def doppler_bin_to_velocity(bin_idx, num_bins, prf_hz, lam):
+    centered_idx = bin_idx - num_bins // 2
+    fd = centered_idx * (prf_hz / num_bins)
+    return (fd * lam) / 2
+
+
+def get_valid_range_bins(n_fft, sample_rate, freq_slope, min_range_m, max_range_m):
+    valid_bins = []
+    for r_bin in range(n_fft):
+        rng = range_bin_to_meters(r_bin, sample_rate, freq_slope, n_fft)
+        if min_range_m <= rng <= max_range_m:
+            valid_bins.append(r_bin)
+    return np.array(valid_bins, dtype=int)
+
+
+def apply_range_gate(power_map, valid_range_bins):
+    gated = np.zeros_like(power_map)
+    gated[:, valid_range_bins] = power_map[:, valid_range_bins]
+    return gated
+
+
+def apply_doppler_gate(power_map, exclude_bins=4):
+    gated = power_map.copy()
+    center = gated.shape[0] // 2
+    gated[center - exclude_bins:center + exclude_bins + 1, :] = 0
+    return gated
+
+
+# =========================================================
+# MICRO-DOPPLER
+# =========================================================
+def generate_micro_doppler(doppler_cube):
+    md = np.mean(np.abs(doppler_cube), axis=(2, 3))
+    md_db = 20 * np.log10(md + 1e-6)
+    return md_db.T  # shape: (doppler_bins, frames)
+
+
+def plot_micro_doppler(micro_doppler, title='Micro-Doppler Signature'):
+    plt.figure(figsize=(14, 6))
+    positive_vals = micro_doppler[micro_doppler > 0]
+
+    if len(positive_vals) == 0:
+        plt.imshow(micro_doppler, aspect='auto', cmap='jet')
+    else:
+        plt.imshow(
+            micro_doppler,
+            aspect='auto',
+            cmap='jet',
+            norm=colors.LogNorm(vmin=np.min(positive_vals), vmax=np.max(positive_vals))
+        )
+
+    plt.colorbar(label='Intensity (dB)')
+    plt.xlabel('Time (frames)', fontsize=12, fontweight='bold')
+    plt.ylabel('Doppler Bins', fontsize=12, fontweight='bold')
+    plt.title(title, fontsize=15, fontweight='bold')
+    plt.tight_layout()
+    plt.show()
+
+
+def extract_velocity_profile(micro_doppler, threshold=0.5):
+    velocity_profile = np.max(micro_doppler, axis=0)
+    max_val = np.max(velocity_profile)
+    if max_val > 0:
+        velocity_profile[velocity_profile < threshold * max_val] = 0
+    return velocity_profile
+
+
+def plot_velocity_profile(velocity_profile):
+    x = np.arange(len(velocity_profile))
+    y = velocity_profile
+
+    # Moving average smoothing
+    window = 5
+    if len(y) >= window:
+        y_smooth = np.convolve(y, np.ones(window) / window, mode='same')
+    else:
+        y_smooth = y.copy()
+
+    mean_val = np.mean(y)
+    max_idx = np.argmax(y)
+    min_idx = np.argmin(y)
+
+    plt.figure(figsize=(13, 6))
+
+    # Original light line
+    plt.plot(
+        x, y,
+        color='lightsteelblue',
+        linewidth=1.6,
+        alpha=0.9,
+        zorder=2
+    )
+
+    # Smoothed main line
+    plt.plot(
+        x, y_smooth,
+        color='navy',
+        linewidth=3.0,
+        zorder=4
+    )
+
+    # Area under curve
+    plt.fill_between(
+        x, y_smooth, 0,
+        color='deepskyblue',
+        alpha=0.28,
+        zorder=1
+    )
+
+    # Colored points
+    plt.scatter(
+        x, y,
+        c=y,
+        cmap='plasma',
+        s=32,
+        edgecolors='black',
+        linewidths=0.3,
+        zorder=5
+    )
+
+    # Mean line
+    plt.axhline(
+        mean_val,
+        color='darkred',
+        linestyle='--',
+        linewidth=1.8,
+        zorder=3
+    )
+
+    # Peak point
+    plt.scatter(
+        x[max_idx], y[max_idx],
+        color='red',
+        s=95,
+        edgecolors='black',
+        zorder=6
+    )
+    plt.annotate(
+        f'Peak = {y[max_idx]:.2f}',
+        xy=(x[max_idx], y[max_idx]),
+        xytext=(x[max_idx] + 2, y[max_idx] * 0.9 if y[max_idx] != 0 else 0.5),
+        arrowprops=dict(arrowstyle='->', color='red', lw=1.4),
+        fontsize=10,
+        color='red',
+        fontweight='bold'
+    )
+
+    # Minimum point
+    plt.scatter(
+        x[min_idx], y[min_idx],
+        color='gold',
+        s=85,
+        edgecolors='black',
+        zorder=6
+    )
+    plt.annotate(
+        f'Min = {y[min_idx]:.2f}',
+        xy=(x[min_idx], y[min_idx]),
+        xytext=(x[min_idx] + 2, y[min_idx] + 0.05 * (np.max(y) + 1)),
+        arrowprops=dict(arrowstyle='->', color='darkorange', lw=1.4),
+        fontsize=10,
+        color='darkorange',
+        fontweight='bold'
+    )
+
+    plt.title('Enhanced Velocity Profile of Complete Fall Activity', fontsize=16, fontweight='bold')
+    plt.xlabel('Time (Frames)', fontsize=12, fontweight='bold')
+    plt.ylabel('Velocity Magnitude', fontsize=12, fontweight='bold')
+    plt.grid(True, linestyle='--', alpha=0.35)
+
+    # Bottom labels in straight line
+    plt.figtext(0.08, 0.01, '─ Original Velocity', color='lightsteelblue', fontsize=10, fontweight='bold')
+    plt.figtext(0.27, 0.01, '─ Smoothed Velocity', color='navy', fontsize=10, fontweight='bold')
+    plt.figtext(0.48, 0.01, '─ Mean Line', color='darkred', fontsize=10, fontweight='bold')
+    plt.figtext(0.62, 0.01, '● Peak Point', color='red', fontsize=10, fontweight='bold')
+    plt.figtext(0.77, 0.01, '● Min Point', color='darkorange', fontsize=10, fontweight='bold')
+
+    plt.tight_layout(rect=[0, 0.05, 1, 1])
+    plt.show()
+
+
+def compute_velocity_statistics(velocity_profile):
+    mean_velocity = np.mean(velocity_profile)
+    median_velocity = np.median(velocity_profile)
+    std_velocity = np.std(velocity_profile)
+    max_velocity = np.max(velocity_profile)
+    min_velocity = np.min(velocity_profile)
+    variance_velocity = np.var(velocity_profile)
+
+    if np.all(velocity_profile == velocity_profile[0]):
+        skewness_velocity = 0.0
+        kurtosis_velocity = 0.0
+    else:
+        skewness_velocity = skew(velocity_profile)
+        kurtosis_velocity = kurtosis(velocity_profile)
+
+    acceleration = np.diff(velocity_profile)
+
+    if len(acceleration) > 0:
+        mean_acceleration = np.mean(acceleration)
+        std_acceleration = np.std(acceleration)
+        max_acceleration = np.max(acceleration)
+    else:
+        mean_acceleration = 0.0
+        std_acceleration = 0.0
+        max_acceleration = 0.0
+
+    jerkiness = np.mean(np.abs(np.diff(acceleration))) if len(acceleration) > 1 else 0.0
+
+    return {
+        'Mean Velocity': mean_velocity,
+        'Median Velocity': median_velocity,
+        'Standard Deviation': std_velocity,
+        'Max Velocity': max_velocity,
+        'Min Velocity': min_velocity,
+        'Variance': variance_velocity,
+        'Skewness': skewness_velocity,
+        'Kurtosis': kurtosis_velocity,
+        'Mean Acceleration': mean_acceleration,
+        'Std Acceleration': std_acceleration,
+        'Max Acceleration': max_acceleration,
+        'Jerkiness': jerkiness
+    }
+
+
+def compute_zero_crossing_rate(signal):
+    zero_crossings = np.sum(np.abs(np.diff(np.sign(signal)))) / 2
+    return zero_crossings / len(signal) if len(signal) > 0 else 0.0
+
+
+def compute_rms_value(signal):
+    return np.sqrt(np.mean(signal ** 2)) if len(signal) > 0 else 0.0
+
+
+# =========================================================
+# CFAR
+# =========================================================
+def ca_cfar_2d(power_map, train_r=6, train_d=6, guard_r=2, guard_d=2, scale=4.5):
+    rows, cols = power_map.shape
+    detections = np.zeros_like(power_map, dtype=np.uint8)
+
+    for i in range(train_d + guard_d, rows - (train_d + guard_d)):
+        for j in range(train_r + guard_r, cols - (train_r + guard_r)):
+
+            r_start = j - (train_r + guard_r)
+            r_end = j + (train_r + guard_r) + 1
+            d_start = i - (train_d + guard_d)
+            d_end = i + (train_d + guard_d) + 1
+
+            window = power_map[d_start:d_end, r_start:r_end].copy()
+
+            g_r_start = train_r
+            g_r_end = train_r + 2 * guard_r + 1
+            g_d_start = train_d
+            g_d_end = train_d + 2 * guard_d + 1
+
+            window[g_d_start:g_d_end, g_r_start:g_r_end] = 0
+
+            noise_cells = window[window > 0]
+            if len(noise_cells) == 0:
+                continue
+
+            noise_level = np.mean(noise_cells)
+            threshold = scale * noise_level
+
+            if power_map[i, j] > threshold:
+                detections[i, j] = 1
+
+    return detections
+
+
+# =========================================================
+# BARTLETT ANGLE ESTIMATION
+# =========================================================
+def steering_vector(theta, num_rx, d, lam):
+    n = np.arange(num_rx)
+    return np.exp(-1j * 2 * np.pi * d * n * np.sin(theta) / lam)
+
+
+def bartlett_angle_estimation(rx_snapshot, d, lam, angle_grid_deg=np.arange(-60, 61, 1)):
+    spectrum = []
+    for ang in angle_grid_deg:
+        theta = np.deg2rad(ang)
+        a = steering_vector(theta, len(rx_snapshot), d, lam)
+        p = np.abs(np.conj(a).T @ rx_snapshot) ** 2
+        spectrum.append(p)
+
+    spectrum = np.array(spectrum)
+    best_idx = np.argmax(spectrum)
+    return angle_grid_deg[best_idx]
+
+
+# =========================================================
+# POINT CLOUD PER FRAME
+# =========================================================
+def extract_point_cloud_from_frame(
+    doppler_cube,
+    frame_idx,
+    sample_rate,
+    freq_slope,
+    range_fft_size,
+    doppler_fft_size,
+    num_chirps,
+    d,
+    lam,
+    guard_r,
+    guard_d,
+    train_r,
+    train_d,
+    cfar_scale,
+    doppler_exclude_bins,
+    min_range_m,
+    max_range_m,
+    max_points=100,
+    power_threshold_ratio=0.15
+):
+    frame_cube = doppler_cube[frame_idx]
+
+    power_map = np.sum(np.abs(frame_cube) ** 2, axis=2)
+
+    valid_range_bins = get_valid_range_bins(
+        range_fft_size, sample_rate, freq_slope, min_range_m, max_range_m
+    )
+    power_map = apply_range_gate(power_map, valid_range_bins)
+    power_map = apply_doppler_gate(power_map, exclude_bins=doppler_exclude_bins)
+
+    max_power = np.max(power_map)
+    if max_power <= 0:
+        return np.empty((0, 6)), power_map, np.zeros_like(power_map)
+
+    power_map[power_map < power_threshold_ratio * max_power] = 0
+
+    detections = ca_cfar_2d(
+        power_map,
+        train_r=train_r,
+        train_d=train_d,
+        guard_r=guard_r,
+        guard_d=guard_d,
+        scale=cfar_scale
+    )
+
+    det_indices = np.argwhere(detections == 1)
+
+    frame_period_s = 0.05
+    prf_hz = num_chirps / frame_period_s
+
+    points = []
+
+    for d_bin, r_bin in det_indices:
+        rx_snapshot = frame_cube[d_bin, r_bin, :]
+
+        rng = range_bin_to_meters(r_bin, sample_rate, freq_slope, range_fft_size)
+        vel = doppler_bin_to_velocity(d_bin, doppler_fft_size, prf_hz, lam)
+
+        angle_deg = bartlett_angle_estimation(rx_snapshot, d, lam)
+        theta = np.deg2rad(angle_deg)
+
+        x = rng * np.sin(theta)
+        y = rng * np.cos(theta)
+        power = power_map[d_bin, r_bin]
+
+        points.append([frame_idx, x, y, vel, power, angle_deg])
+
+    if len(points) == 0:
+        return np.empty((0, 6)), power_map, detections
+
+    points = np.array(points)
+    points = points[np.argsort(points[:, 4])[::-1]]
+    points = points[:max_points]
+
+    return points, power_map, detections
+
+
+# =========================================================
+# COMPLETE TEMPORAL POINT CLOUD
+# =========================================================
+def extract_temporal_point_cloud_flow(
+    doppler_cube,
+    sample_rate,
+    freq_slope,
+    range_fft_size,
+    doppler_fft_size,
+    num_chirps,
+    d,
+    lam,
+    guard_r,
+    guard_d,
+    train_r,
+    train_d,
+    cfar_scale,
+    doppler_exclude_bins,
+    min_range_m,
+    max_range_m,
+    max_points=100,
+    power_threshold_ratio=0.15
+):
+    all_points = []
+
+    for frame_idx in range(doppler_cube.shape[0]):
+        points, _, _ = extract_point_cloud_from_frame(
+            doppler_cube=doppler_cube,
+            frame_idx=frame_idx,
+            sample_rate=sample_rate,
+            freq_slope=freq_slope,
+            range_fft_size=range_fft_size,
+            doppler_fft_size=doppler_fft_size,
+            num_chirps=num_chirps,
+            d=d,
+            lam=lam,
+            guard_r=guard_r,
+            guard_d=guard_d,
+            train_r=train_r,
+            train_d=train_d,
+            cfar_scale=cfar_scale,
+            doppler_exclude_bins=doppler_exclude_bins,
+            min_range_m=min_range_m,
+            max_range_m=max_range_m,
+            max_points=max_points,
+            power_threshold_ratio=power_threshold_ratio
+        )
+
+        if len(points) > 0:
+            all_points.append(points)
+
+    if len(all_points) == 0:
+        return np.empty((0, 6))
+
+    return np.vstack(all_points)
+
+
+# =========================================================
+# VISUALIZATION
+# =========================================================
+def plot_temporal_2d_flow(points, title='2D Temporal Point Cloud Flow'):
+    if len(points) == 0:
+        print("No temporal points found.")
+        return
+
+    plt.figure(figsize=(8, 8))
+    sc = plt.scatter(points[:, 1], points[:, 2], c=points[:, 0], s=18, cmap='turbo')
+    plt.colorbar(sc, label='Frame Index')
+    plt.xlabel('Cross-Range X (m)', fontsize=12, fontweight='bold')
+    plt.ylabel('Range Y (m)', fontsize=12, fontweight='bold')
+    plt.title(title, fontsize=15, fontweight='bold')
+    plt.grid(True, linestyle='--', alpha=0.35)
+    plt.axis('equal')
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_temporal_3d_flow(points, title='3D Activity Flow Point Cloud'):
+    if len(points) == 0:
+        print("No temporal points found.")
+        return
+
+    fig = plt.figure(figsize=(9, 7))
+    ax = fig.add_subplot(111, projection='3d')
+
+    x = points[:, 1]
+    y = points[:, 2]
+    z = points[:, 0]
+    cvals = points[:, 3]
+
+    sc = ax.scatter(x, y, z, c=cvals, s=15, cmap='plasma')
+    fig.colorbar(sc, ax=ax, shrink=0.75, label='Velocity (m/s)')
+
+    ax.set_xlabel('X (m)')
+    ax.set_ylabel('Y (m)')
+    ax.set_zlabel('Frame Index')
+    ax.set_title(title)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_framewise_centroid_trajectory(points, title='Fall Trajectory Using Frame Centroids'):
+    if len(points) == 0:
+        print("No temporal points found.")
+        return
+
+    unique_frames = np.unique(points[:, 0]).astype(int)
+    traj = []
+
+    for f in unique_frames:
+        frame_points = points[points[:, 0] == f]
+        cx = np.mean(frame_points[:, 1])
+        cy = np.mean(frame_points[:, 2])
+        traj.append([f, cx, cy])
+
+    traj = np.array(traj)
+
+    plt.figure(figsize=(8, 8))
+    plt.plot(traj[:, 1], traj[:, 2], '-o', linewidth=2.5, markersize=5, color='darkgreen')
+    for i in range(len(traj)):
+        plt.text(traj[i, 1], traj[i, 2], str(int(traj[i, 0])), fontsize=8)
+
+    plt.xlabel('Cross-Range X (m)', fontsize=12, fontweight='bold')
+    plt.ylabel('Range Y (m)', fontsize=12, fontweight='bold')
+    plt.title(title, fontsize=15, fontweight='bold')
+    plt.grid(True, linestyle='--', alpha=0.35)
+    plt.axis('equal')
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_velocity_over_time(points, title='Point-Cloud Velocity Trend'):
+    if len(points) == 0:
+        print("No temporal points found.")
+        return
+
+    unique_frames = np.unique(points[:, 0]).astype(int)
+    avg_vel = []
+
+    for f in unique_frames:
+        frame_points = points[points[:, 0] == f]
+        avg_vel.append([f, np.mean(np.abs(frame_points[:, 3]))])
+
+    avg_vel = np.array(avg_vel)
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(avg_vel[:, 0], avg_vel[:, 1], marker='o', color='purple', linewidth=2.2)
+    plt.fill_between(avg_vel[:, 0], avg_vel[:, 1], color='violet', alpha=0.25)
+    plt.xlabel('Frame Index', fontsize=12, fontweight='bold')
+    plt.ylabel('Average |Velocity| (m/s)', fontsize=12, fontweight='bold')
+    plt.title(title, fontsize=15, fontweight='bold')
+    plt.grid(True, linestyle='--', alpha=0.35)
+    plt.tight_layout()
+    plt.show()
+
+
+# =========================================================
+# MAIN
+# =========================================================
+radar_data = read_radar_data(
+    filename,
+    num_frames,
+    num_chirps,
+    num_samples_per_chirp,
+    num_rx_antennas
+)
+
+print("Raw radar data shape:", radar_data.shape)
+
+radar_data = remove_dc_clutter(radar_data)
+
+range_cube = compute_range_fft(radar_data, n_fft=range_fft_size)
+print("Range cube shape:", range_cube.shape)
+
+doppler_cube = compute_doppler_fft(range_cube, n_fft=doppler_fft_size)
+print("Doppler cube shape:", doppler_cube.shape)
+
+# ---------------- MICRO-DOPPLER ----------------
+micro_doppler_signature = generate_micro_doppler(doppler_cube)
+print("Micro-Doppler shape:", micro_doppler_signature.shape)
+
+plot_micro_doppler(micro_doppler_signature, title='Micro-Doppler Signature for Complete Fall')
+
+velocity_profile = extract_velocity_profile(micro_doppler_signature, threshold=0.5)
+plot_velocity_profile(velocity_profile)
+
+velocity_stats = compute_velocity_statistics(velocity_profile)
+print("\nVelocity Profile Statistics:")
+for stat, value in velocity_stats.items():
+    print(f"{stat}: {value:.4f}")
+
+zcr = compute_zero_crossing_rate(velocity_profile)
+print(f"\nZero-Crossing Rate: {zcr:.4f}")
+
+rms_value = compute_rms_value(velocity_profile)
+print(f"RMS Value: {rms_value:.4f}")
+
+# ---------------- COMPLETE FALL FLOW ----------------
+temporal_points = extract_temporal_point_cloud_flow(
+    doppler_cube=doppler_cube,
+    sample_rate=sample_rate,
+    freq_slope=freq_slope,
+    range_fft_size=range_fft_size,
+    doppler_fft_size=doppler_fft_size,
+    num_chirps=num_chirps,
+    d=d,
+    lam=lam,
+    guard_r=guard_r,
+    guard_d=guard_d,
+    train_r=train_r,
+    train_d=train_d,
+    cfar_scale=cfar_scale,
+    doppler_exclude_bins=doppler_exclude_bins,
+    min_range_m=min_range_m,
+    max_range_m=max_range_m,
+    max_points=max_points_per_frame,
+    power_threshold_ratio=power_threshold_ratio
+)
+
+print("Temporal point cloud shape:", temporal_points.shape)
+
+plot_temporal_2d_flow(
+    temporal_points,
+    title='2D Temporal Point Cloud Flow of Complete Fall'
+)
+
+plot_temporal_3d_flow(
+    temporal_points,
+    title='3D Temporal Flow of Complete Fall (Time as Z-axis)'
+)
+
+plot_framewise_centroid_trajectory(
+    temporal_points,
+    title='Centroid Trajectory of Fall Farword'
+)
+
+plot_velocity_over_time(
+    temporal_points,
+    title='Average Point-Cloud Velocity Through Fall Farword'
+)
